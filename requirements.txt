@@ -5,3 +5,4 @@ scipy
 pandas
 openpyxl
 pillow
+# v11 – restart to reload physics/optimization modules
