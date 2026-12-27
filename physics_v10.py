@@ -13,7 +13,6 @@ v10 changes vs v9:
 
 import math
 import numpy as np
-from scipy.integrate import solve_ivp
 from scipy.optimize import brentq
 
 # ── Prototype defaults ───────────────────────────────────────────────────────
@@ -21,7 +20,7 @@ PROTOTYPE = {
     'D_displacer': 75.0,    # mm
     'S_displacer': 120.0,   # mm
     'D_power':     65.6,    # mm
-    'S_power':     65.6,    # mm
+    'S_power':     61.6,    # mm  (capstone report & drawings)
     'phi_deg':     90.0,    # degrees
     'D_r':         40.0,    # mm
     'L_r':         236.0,   # mm
@@ -76,7 +75,7 @@ def build_geometry(ps):
     V10 important rule:
     If L_r < 5 mm, this is the no-regenerator case.
     The regenerator is replaced by a realistic minimal connecting pipe.
-    This must happen here, before Schmidt / adiabatic cycle calculation,
+    This must happen here, before the Schmidt cycle calculation,
     so the thermodynamic cycle uses the correct dead volume.
     """
     g = dict(ps)
@@ -131,7 +130,7 @@ def _vol_arrays(geom, theta):
 def schmidt_cycle(geom, gas, P_target):
     """
     Closed-form isothermal (Schmidt) analysis.
-    Returns result dict including M (gas mass, shared reference for adiabatic).
+    Returns result dict including M (gas mass).
     """
     theta = np.deg2rad(np.arange(361))
     V_e, V_c = _vol_arrays(geom, theta)
@@ -146,108 +145,6 @@ def schmidt_cycle(geom, gas, P_target):
         T_e=np.full_like(theta, T_h),
         M=M, T_r=T_r, model='Schmidt (Isothermal)'
     )
-
-
-# ── Adiabatic cycle (Urieli-Berchowitz, mass-flow upwind) ────────────────────
-def _adiabatic_rhs(theta, y, geom, gas):
-    """
-    ODE right-hand side for the ideal adiabatic model.
-
-    Two-pass upwind scheme: avoids assigning wrong enthalpy at mass-flow
-    direction reversals. See physics_v9_4 docstring for full derivation.
-    """
-    P, T_c, T_e, m_c, m_e = y
-    if P <= 0 or T_c <= 0 or T_e <= 0 or m_c <= 0 or m_e <= 0:
-        return [0, 0, 0, 0, 0]
-
-    V_e = geom['V_cle'] + (geom['V_swe'] / 2) * (1 + np.cos(theta))
-    V_c = (geom['V_clc']
-           + (geom['V_swc'] / 2) * (1 + np.cos(theta - geom['phi']))
-           + (geom['V_swe'] / 2) * (1 - np.cos(theta)))
-    dV_e = -(geom['V_swe'] / 2) * np.sin(theta)
-    dV_c = (-(geom['V_swc'] / 2) * np.sin(theta - geom['phi'])
-             + (geom['V_swe'] / 2) * np.sin(theta))
-
-    g_rat = gas['gamma']
-    T_h   = gas['T_h']; T_k = gas['T_k']; T_r = gas['T_r']; R = gas['R']
-
-    # Pass 1: provisional dP with volume-sign upwind
-    T_ck_p = T_c if dV_c < 0 else T_k
-    T_he_p = T_h if dV_e > 0 else T_e
-
-    num_p = -g_rat * P * (dV_c / T_ck_p + dV_e / T_he_p)
-    den_p = (V_c / T_ck_p
-             + g_rat * (geom['V_k'] / T_k + geom['V_r'] / T_r + geom['V_h'] / T_h)
-             + V_e / T_he_p)
-    dP_p  = num_p / den_p
-
-    dmc_p = (P * dV_c + V_c * dP_p / g_rat) / (R * T_ck_p)
-    dme_p = (P * dV_e + V_e * dP_p / g_rat) / (R * T_he_p)
-
-    # Pass 2: correct upwind direction by mass-flow sign
-    T_ck = T_k if dmc_p > 0 else T_c
-    T_he = T_h if dme_p > 0 else T_e
-
-    num  = -g_rat * P * (dV_c / T_ck + dV_e / T_he)
-    den  = (V_c / T_ck
-            + g_rat * (geom['V_k'] / T_k + geom['V_r'] / T_r + geom['V_h'] / T_h)
-            + V_e / T_he)
-    dP   = num / den
-    dmc  = (P * dV_c + V_c * dP / g_rat) / (R * T_ck)
-    dme  = (P * dV_e + V_e * dP / g_rat) / (R * T_he)
-    dT_c = T_c * (dP / P + dV_c / V_c - dmc / m_c)
-    dT_e = T_e * (dP / P + dV_e / V_e - dme / m_e)
-    return [dP, dT_c, dT_e, dmc, dme]
-
-
-def adiabatic_cycle(geom, gas, M_fixed, max_cycles=20, tol=0.5):
-    """
-    Option A — Fair comparison.
-    Receives M_fixed (= Schmidt mass for the same P_mean target).
-    P_mean is an OUTPUT — it may differ from the Schmidt target pressure.
-    """
-    T_h, T_k = gas['T_h'], gas['T_k']
-    T_r = (T_h - T_k) / math.log(T_h / T_k)
-    gas['T_r'] = T_r
-
-    theta_eval = np.linspace(0, 2 * math.pi, 361)
-    V_e_arr, V_c_arr = _vol_arrays(geom, theta_eval)
-
-    Sigma0 = (V_c_arr[0] / T_k
-              + geom['V_k'] / T_k + geom['V_r'] / T_r + geom['V_h'] / T_h
-              + V_e_arr[0] / T_h)
-    P0  = M_fixed * gas['R'] / Sigma0
-    mc0 = P0 * V_c_arr[0] / (gas['R'] * T_k)
-    me0 = P0 * V_e_arr[0] / (gas['R'] * T_h)
-    y0  = [P0, T_k, T_h, mc0, me0]
-
-    for cycle in range(max_cycles):
-        try:
-            sol = solve_ivp(
-                _adiabatic_rhs, (0, 2 * math.pi), y0,
-                t_eval=theta_eval, args=(geom, gas),
-                method='RK45', rtol=1e-8, atol=1e-11,
-                max_step=math.radians(0.5)
-            )
-            if not sol.success:
-                return None
-        except Exception:
-            return None
-
-        P_arr, Tc_arr, Te_arr, mc_arr, me_arr = sol.y
-        dTc = abs(Tc_arr[-1] - y0[1])
-        dTe = abs(Te_arr[-1] - y0[2])
-        if dTc < tol and dTe < tol and cycle > 0:
-            break
-        y0 = [P_arr[-1], Tc_arr[-1], Te_arr[-1], mc_arr[-1], me_arr[-1]]
-
-    return dict(
-        theta=theta_eval, V_e=V_e_arr, V_c=V_c_arr,
-        P=P_arr, T_c=Tc_arr, T_e=Te_arr,
-        M=M_fixed, T_r=T_r, model='Adiabatic (RK45)',
-        cycles_to_converge=cycle + 1
-    )
-
 
 
 # ── Regenerator NTU effectiveness ─────────────────────────────────────────────
@@ -306,73 +203,6 @@ def regenerator_effectiveness_ntu(result, geom, gas, params_si, eps_input):
     except Exception:
         # Fail-safe: do not crash the simulator; fall back to conservative low effectiveness.
         return 0.0, 0.0, 0.0, 0.0, 0.0
-
-
-def adiabatic_cycle_match_pressure(geom, gas, P_target, M_guess, max_cycles=20, tol=0.5):
-    """
-    Run the adiabatic model with gas mass adjusted so that:
-        mean(P_adiabatic) = P_target
-
-    This gives a clearer Schmidt-vs-Adiabatic comparison:
-    same geometry, same gas, same temperatures, same target mean pressure.
-    """
-    def run_for_mass(M):
-        if M <= 0:
-            return None
-        return adiabatic_cycle(geom, dict(gas), M, max_cycles=max_cycles, tol=tol)
-
-    def pressure_error(M):
-        res = run_for_mass(M)
-        if res is None:
-            raise ValueError("adiabatic solver failed")
-        return float(np.mean(res['P']) - P_target)
-
-    # First try around the Schmidt mass.
-    lo = max(M_guess * 0.20, 1e-9)
-    hi = max(M_guess * 5.00, lo * 10)
-
-    f_lo = None
-    f_hi = None
-
-    # Expand bracket until the target pressure is bracketed.
-    for _ in range(10):
-        try:
-            f_lo = pressure_error(lo)
-            f_hi = pressure_error(hi)
-            if f_lo == 0:
-                return run_for_mass(lo)
-            if f_hi == 0:
-                return run_for_mass(hi)
-            if f_lo * f_hi < 0:
-                break
-        except Exception:
-            pass
-
-        lo = max(lo * 0.5, 1e-10)
-        hi = hi * 2.0
-    else:
-        # Fallback: pressure is almost linear with mass, so scale M_guess.
-        trial = run_for_mass(M_guess)
-        if trial is None:
-            return None
-        P_mean_trial = float(np.mean(trial['P']))
-        if P_mean_trial <= 0:
-            return None
-        M_scaled = M_guess * (P_target / P_mean_trial)
-        return run_for_mass(M_scaled)
-
-    try:
-        M_match = brentq(lambda M: pressure_error(M), lo, hi, xtol=1e-10, rtol=1e-8, maxiter=40)
-        return run_for_mass(M_match)
-    except Exception:
-        trial = run_for_mass(M_guess)
-        if trial is None:
-            return None
-        P_mean_trial = float(np.mean(trial['P']))
-        if P_mean_trial <= 0:
-            return None
-        M_scaled = M_guess * (P_target / P_mean_trial)
-        return run_for_mass(M_scaled)
 
 
 # ── Loss model ────────────────────────────────────────────────────────────────
@@ -504,13 +334,10 @@ def compute_losses(result, geom, gas, params_si, losses_flags):
     # Use the gas mass that is actually shuttled through the regenerator,
     # not the full total gas mass M. Using full M is an aggressive upper bound
     # and can strongly overestimate Q_miss.
-    if 'm_e' in result:
-        m_shuttled = float(np.max(result['m_e']) - np.min(result['m_e']))
-    else:
-        # Kinematic Schmidt fallback: estimate exchanged mass fraction from
-        # displacer swept volume relative to total active gas volume.
-        denom = geom['V_swe'] + geom['V_swc'] + geom['V_r_lumped']
-        m_shuttled = M * (geom['V_swe'] / denom) if denom > 0 else 0.0
+    # Kinematic estimate: exchanged mass fraction from the displacer swept volume
+    # relative to the total active gas volume.
+    denom = geom['V_swe'] + geom['V_swc'] + geom['V_r_lumped']
+    m_shuttled = M * (geom['V_swe'] / denom) if denom > 0 else 0.0
 
     # Clamp to physically reasonable bounds.
     m_shuttled = max(0.0, min(float(m_shuttled), float(M)))
@@ -547,6 +374,9 @@ def compute_losses(result, geom, gas, params_si, losses_flags):
         L_eff  = params_si.get('L_displacer_effective', PROTOTYPE['L_displacer_effective'])
         gap    = params_si.get('gap', PROTOTYPE['gap'])
         D_eff  = params_si.get('D_displacer_effective', PROTOTYPE['D_displacer_effective'])
+        # v11: the effective shuttle diameter scales with the displacer bore, so the
+        # shuttle loss stays consistent when the displacer diameter is optimized (Stage 4).
+        D_eff  = D_eff * params_si['D_displacer'] / (PROTOTYPE['D_displacer'] * 1e-3)
         Q_shuttle_W = (k_g * S_d ** 2 * math.pi * D_eff
                        / (8.0 * gap * L_eff)
                        * (gas['T_h'] - gas['T_k']))
@@ -569,13 +399,17 @@ def compute_losses(result, geom, gas, params_si, losses_flags):
 # ── Top-level simulate() ──────────────────────────────────────────────────────
 def simulate(params, model='schmidt', losses_flags=None):
     """
-    Run Schmidt and/or Adiabatic cycle, apply loss model.
-    Schmidt uses P_target directly. Adiabatic adjusts gas mass so mean(P) = P_target.
+    Run the Schmidt (isothermal) cycle and apply the loss model.
+
+    v11: the adiabatic model was removed; `model` is kept for call compatibility
+    and must be 'schmidt'.
 
     Returns dict with keys: result, losses, geom, gas, params, params_si,
                             losses_flags, model, M_schmidt.
     Returns None on solver failure.
     """
+    if model != 'schmidt':
+        raise ValueError("Only the Schmidt model is available (adiabatic model removed in v11).")
     if losses_flags is None:
         losses_flags = dict(flow=True, regen_imp=True, mechanical=True,
                             wall_cond=True, leakage=True, shuttle=True)
@@ -587,15 +421,8 @@ def simulate(params, model='schmidt', losses_flags=None):
     gas['T_k'] = params['T_k']
     P_target   = params_si['P_mean']
 
-    result_s  = schmidt_cycle(geom, gas, P_target)
-    M_schmidt = result_s['M']
-
-    if model == 'schmidt':
-        result = result_s
-    else:
-        result = adiabatic_cycle_match_pressure(geom, gas, P_target, M_schmidt)
-        if result is None:
-            return None
+    result    = schmidt_cycle(geom, gas, P_target)
+    M_schmidt = result['M']
 
     losses_out = compute_losses(result, geom, gas, params_si, losses_flags)
     return dict(
@@ -728,7 +555,7 @@ def sweep_qin(params, Q_in_values, model='schmidt', losses_flags=None,
     ----------
     params      : dict   engine parameters (T_h will be overridden internally)
     Q_in_values : array  target Q_in values in Watts
-    model       : str    'schmidt' or 'adiabatic'
+    model       : str    'schmidt' (only model available)
     losses_flags: dict   same as simulate()
     no_regen    : bool   if True, set L_r=0.001 to trigger no-regen mode
 
@@ -774,7 +601,7 @@ def frequency_torque_sweep(params, f_values, model='schmidt', losses_flags=None)
     ----------
     params  : dict  engine parameters (f will be overridden)
     f_values: array frequencies in Hz
-    model   : str   'schmidt' or 'adiabatic'
+    model   : str   'schmidt' (only model available)
 
     Returns
     -------
@@ -858,7 +685,7 @@ def gas_comparison(params, Q_in_max=1500.0, P_max=10.0, model='schmidt',
     params   : dict  engine parameters (gas and P_mean_bar will be overridden)
     Q_in_max : float heat budget ceiling [W]
     P_max    : float maximum pressure to sweep [bar]
-    model    : str   'schmidt' or 'adiabatic'
+    model    : str   'schmidt' (only model available)
 
     Returns
     -------

@@ -1,5 +1,5 @@
 """
-animation_v10.py — Adiabatic Gamma Stirling Cycle — qualitative visualization
+animation_v10.py — Gamma Stirling Cycle — qualitative visualization
 v10: gauge fix — three gauges stacked vertically with no overlap.
      Figure bottom extended to fit T_c gauge.
 """
@@ -441,7 +441,7 @@ def build_engine_animation(geom_frozen, params_frozen, mode='Auto', render_versi
         ax.text((xP0+xP1)/2, yP-R_P-W-0.17, 'POWER CYLINDER',
                 color='#444', fontsize=7, ha='center', fontweight='bold', zorder=3)
         ax.text((fig_x0+fig_x1)/2, fig_y1-0.10,
-                'Adiabatic Gamma Stirling Cycle — qualitative visualization',
+                'Gamma Stirling Cycle — qualitative visualization',
                 color='#333', fontsize=8.5, ha='center', fontstyle='italic', zorder=3)
         for sign, yoff, col in [(+1, R_R*0.4, '#C62828'), (-1, -R_R*0.4, '#1565C0')]:
             xa = xR0 + lR * 0.5
@@ -950,7 +950,7 @@ def export_animation_60s(output_path=None):
     ax.text((xP0+xP1)/2, yP-R_P-W-0.17, 'POWER CYLINDER',
             color='#444', fontsize=7, ha='center', fontweight='bold', zorder=3)
     ax.text((fig_x0+fig_x1)/2, fig_y1-0.10,
-            'Adiabatic Gamma Stirling Cycle — qualitative visualization',
+            'Gamma Stirling Cycle — qualitative visualization',
             color='#333', fontsize=8.5, ha='center', fontstyle='italic', zorder=3)
     for sign, yoff, col in [(+1, R_R*0.4, '#C62828'), (-1, -R_R*0.4, '#1565C0')]:
         xa = xR0 + lR * 0.5

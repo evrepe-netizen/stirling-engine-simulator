@@ -5,7 +5,7 @@ v10 changes vs v9.4:
   - Default heat input raised to 1000 W (no red deficit on load)
   - No-regen P-V overlay on Schmidt and Both tabs
   - Nonlinear Q_in sweep: With vs Without Regenerator
-  - Optimization: Stage 2 (Prototype 2), Stage 3 (Full Geometry), Stage 4 (Operating Conditions)
+  - Optimization: Stage 2 (Stage 2 design), Stage 3 (Full Geometry), Stage 4 (Operating Conditions)
   - Power–Efficiency map, Volume plots, Geometry Summary Table
   - Frequency & Torque Sweep across designs
   - Unified export_excel_v10 function
@@ -143,8 +143,8 @@ def plot_power_efficiency_map(all_results, named_points, title="Power–Efficien
             pass
 
     style_map = {
-        'proto1':    ('#1565C0', 'o', 130, 'Prototype 1'),
-        'proto2':    ('#2E7D32', 's', 130, 'Prototype 2'),
+        'proto1':    ('#1565C0', 'o', 130, 'Baseline'),
+        'proto2':    ('#2E7D32', 's', 130, 'Stage 2 design'),
         'max_power': ('#C62828', '*', 220, 'Max Power'),
         'max_eta':   ('#6A1B9A', '^', 170, 'Max Efficiency'),
         'balanced':  ('#E65100', 'D', 150, 'Balanced'),
@@ -189,8 +189,8 @@ def show_geometry_summary_table(designs):
              each value: dict with 'params', 'losses', 'geom'
     """
     label_map = {
-        'proto1':    'Prototype 1',
-        'proto2':    'Prototype 2',
+        'proto1':    'Baseline',
+        'proto2':    'Stage 2 design',
         'max_power': 'Max Power',
         'max_eta':   'Max Efficiency',
         'balanced':  'Balanced',
@@ -403,10 +403,10 @@ def reset_to_prototype():
 col_title, col_reset = st.columns([4, 1])
 with col_title:
     st.title("🔥 Stirling Engine Simulator v10")
-    st.caption("Gamma-type engine — Schmidt · Adiabatic · Comparison · Optimization · Bi-directional Mode")
+    st.caption("Gamma-type engine — Schmidt model with losses · Optimization · Bi-directional Mode")
 with col_reset:
     st.write(""); st.write("")
-    if st.button("🔄 Reset to Prototype", type="secondary"):
+    if st.button("🔄 Reset to capstone geometry", type="secondary"):
         reset_to_prototype(); st.rerun()
 
 
@@ -519,13 +519,10 @@ with st.spinner("Computing..."):
         params_noreg = dict(params); params_noreg['L_r'] = 0.001
         sim_s_noreg  = simulate_fixed_heat(params_noreg, Q_in_max, model='schmidt',
                                            losses_flags=losses_flags)
-        sim_a        = simulate_fixed_heat(params, Q_in_max, model='adiabatic',
-                                           losses_flags=losses_flags)
     else:
         sim_s = simulate(params, model='schmidt', losses_flags=losses_flags)
         params_noreg = dict(params); params_noreg['L_r'] = 0.001
         sim_s_noreg  = simulate(params_noreg, model='schmidt', losses_flags=losses_flags)
-        sim_a        = simulate(params, model='adiabatic', losses_flags=losses_flags)
 
 # ── Sidebar: calculated regenerator quality from NTU model ───────────────────
 with st.sidebar:
@@ -544,9 +541,31 @@ with st.sidebar:
         st.caption("Regenerator quality will be shown after the simulation runs.")
 
 
-# Store baseline (Prototype 1) for optimization stage comparisons
-if sim_s is not None and 'baseline' not in st.session_state:
+# Store baseline (Baseline) for optimization stage comparisons
+# v11: refreshed on every run, so comparisons always use the current inputs
+# and the current loss settings (previously frozen at first page load).
+if sim_s is not None:
     st.session_state['baseline'] = sim_s
+
+
+# ── v11: evaluate any design with a given model and the current loss settings ──
+def eval_design(p_design, model):
+    """Simulate a design with the CURRENT sidebar loss settings.
+    Used so that every comparison table compares designs with the same model."""
+    try:
+        p = {k: v for k, v in dict(p_design).items() if not str(k).startswith('_')}
+        sim = simulate(p, model=model, losses_flags=losses_flags)
+        return sim['losses'] if sim else None
+    except Exception:
+        return None
+
+
+def loss_settings_caption():
+    on = [name for key, name in (('flow', 'regen flow (Ergun)'), ('regen_imp', 'regen imperfection'),
+                                 ('mechanical', 'friction'), ('wall_cond', 'wall conduction'),
+                                 ('leakage', 'leakage'), ('shuttle', 'shuttle heat'))
+          if losses_flags.get(key, True)]
+    return "Losses included (from the sidebar): " + (", ".join(on) if on else "none") + "."
 
 
 # ── Dead-volume helper ────────────────────────────────────────────────────────
@@ -597,127 +616,6 @@ def show_heat_budget(losses, Q_in_max, fixed_Qin_mode=False):
 
 
 
-# ── Schmidt vs Adiabatic comparison helper ───────────────────────────────────
-def show_schmidt_adiabatic_comparison(designs, losses_flags, title="Schmidt vs Adiabatic Comparison"):
-    """
-    designs: list of (label, params_dict)
-    Runs both Schmidt and Adiabatic for selected designs and displays a comparison table.
-    """
-    if not designs:
-        return
-
-    st.subheader(title)
-    st.caption(
-        "The optimizer selects designs using the Schmidt model. "
-        "Each selected design is then automatically checked with the adiabatic model. "
-        "A large difference indicates that the Schmidt prediction may be over-optimistic."
-    )
-
-    try:
-        import pandas as pd
-
-        rows = []
-        summary = {}
-
-        for label, p_design in designs:
-            summary[label] = {}
-            for model_key, model_label in [
-                ("schmidt", "Schmidt"),
-                ("adiabatic", "Adiabatic"),
-            ]:
-                try:
-                    sim = simulate(dict(p_design), model=model_key, losses_flags=losses_flags)
-                    L = sim["losses"]
-                    summary[label][model_label] = L
-
-                    rows.append({
-                        "Design": label,
-                        "Model": model_label,
-                        "P_brake [W]": f"{L.get('P_brake', 0.0):.2f}",
-                        "η_net [%]": f"{L.get('eta_brake', 0.0)*100:.2f}",
-                        "Q_in [W]": f"{L.get('Q_in_W', 0.0):.1f}",
-                        "ε_reg effective": f"{L.get('eps_reg_effective', 0.0):.3f}",
-                        "T_e range [K]": f"{L.get('T_e_min', 0.0):.0f}–{L.get('T_e_max', 0.0):.0f}",
-                        "T_c range [K]": f"{L.get('T_c_min', 0.0):.0f}–{L.get('T_c_max', 0.0):.0f}",
-                    })
-
-                except Exception as e:
-                    rows.append({
-                        "Design": label,
-                        "Model": model_label,
-                        "P_brake [W]": "ERROR",
-                        "η_net [%]": "ERROR",
-                        "Q_in [W]": str(e)[:60],
-                        "ε_reg effective": "",
-                        "T_e range [K]": "",
-                        "T_c range [K]": "",
-                    })
-
-        if rows:
-            st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True)
-
-        # Difference table: Adiabatic relative to Schmidt
-        diff_rows = []
-        for label, mm in summary.items():
-            Ls = mm.get("Schmidt")
-            La = mm.get("Adiabatic")
-            if not Ls or not La:
-                continue
-
-            def pct_delta(key):
-                a = float(La.get(key, 0.0))
-                s = float(Ls.get(key, 0.0))
-                if abs(s) < 1e-12:
-                    return 0.0
-                return (a - s) / s * 100.0
-
-            diff_rows.append({
-                "Design": label,
-                "ΔP_brake Adiabatic vs Schmidt [%]": f"{pct_delta('P_brake'):+.1f}",
-                "Δη_net [%]": f"{pct_delta('eta_brake'):+.1f}",
-                "ΔQ_in [%]": f"{pct_delta('Q_in_W'):+.1f}",
-            })
-
-        if diff_rows:
-            st.markdown("#### Adiabatic deviation from Schmidt")
-            st.dataframe(pd.DataFrame(diff_rows), width='stretch', hide_index=True)
-
-        # Simple bar chart for P_brake comparison
-        try:
-            labels = []
-            p_s = []
-            p_a = []
-
-            for label, mm in summary.items():
-                if "Schmidt" in mm and "Adiabatic" in mm:
-                    labels.append(label)
-                    p_s.append(mm["Schmidt"].get("P_brake", 0.0))
-                    p_a.append(mm["Adiabatic"].get("P_brake", 0.0))
-
-            if labels:
-                x = np.arange(len(labels))
-                w = 0.36
-
-                fig_cmp, ax_cmp = plt.subplots(figsize=(max(8, len(labels)*1.2), 4.8))
-                ax_cmp.bar(x - w/2, p_s, w, label="Schmidt")
-                ax_cmp.bar(x + w/2, p_a, w, label="Adiabatic")
-                ax_cmp.set_xticks(x)
-                ax_cmp.set_xticklabels(labels, rotation=25, ha='right')
-                ax_cmp.set_ylabel("P_brake [W]")
-                ax_cmp.set_title("Brake Power — Schmidt vs Adiabatic")
-                ax_cmp.grid(axis='y', alpha=0.3)
-                ax_cmp.legend()
-                plt.tight_layout()
-                st.pyplot(fig_cmp)
-                plt.close(fig_cmp)
-        except Exception:
-            pass
-
-    except Exception as e:
-        st.warning(f"Could not build Schmidt vs Adiabatic comparison: {e}")
-
-
-
 # ── Full Excel export for optimization results ───────────────────────────────
 def export_full_results_excel(params, Q_in_max):
     import io
@@ -726,8 +624,7 @@ def export_full_results_excel(params, Q_in_max):
     from openpyxl.styles import Font, PatternFill, Alignment
     from openpyxl.utils import get_column_letter
 
-    lf = dict(flow=True, regen_imp=True, mechanical=True,
-              wall_cond=True, leakage=True, shuttle=False)
+    lf = dict(losses_flags)
 
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -748,8 +645,8 @@ def export_full_results_excel(params, Q_in_max):
             c.alignment = Alignment(horizontal="center")
 
     ws.append(["Stirling Engine Simulator V10 — Full Export"])
-    ws.append(["Purpose", "Export current app state: inputs, optimizations, losses, NTU regenerator metrics, and Schmidt vs Adiabatic comparison"])
-    ws.append(["Methodology", "Schmidt is used for fast candidate generation. The top Schmidt candidates are reranked using the adiabatic model, and the final selected designs are based on this second-order ranking."])
+    ws.append(["Purpose", "Export current app state: inputs, optimizations, losses and NTU regenerator metrics (Schmidt model)"])
+    ws.append(["Methodology", "All designs are generated and selected with the Schmidt model plus the loss model. The heat budget and the volume ratio alpha are hard constraints."])
     ws.append(["Stage 3 note", "Stage 3 reports the Max Power operating point under the selected heat-budget constraint."])
     ws.append(["Alpha constraint", "Geometry optimization applies alpha = V_swc / V_swe <= alpha_max to prevent unrealistic Gamma-engine volume ratios under the Schmidt first-order model."])
     autofit(ws)
@@ -765,10 +662,10 @@ def export_full_results_excel(params, Q_in_max):
 
     # Collect designs
     designs = []
-    designs.append(("Stage 1", "Prototype 1 / Current Inputs", dict(params)))
+    designs.append(("Stage 1", "Baseline / current sidebar inputs", dict(params)))
 
     if "proto2_result" in st.session_state:
-        designs.append(("Stage 2", "Prototype 2", dict(st.session_state["proto2_result"]["params"])))
+        designs.append(("Stage 2", "Stage 2 design", dict(st.session_state["proto2_result"]["params"])))
 
     # Current code naming: Stage 3 operating results are stored in stage4_results
     if "stage4_results" in st.session_state:
@@ -821,7 +718,7 @@ def export_full_results_excel(params, Q_in_max):
     cache = {}
     for stage, design, p_design in designs:
         _, _, alpha = calc_alpha(p_design)
-        for model in ["schmidt", "adiabatic"]:
+        for model in ["schmidt"]:
             sim, err = run_model(p_design, model)
             L = sim.get("losses", {})
             cache[(stage, design, model)] = L
@@ -829,7 +726,7 @@ def export_full_results_excel(params, Q_in_max):
             f = float(p_design.get("f", 10))
             ws_r.append([
                 stage, design, model.capitalize(),
-                p_design.get("_selection_method", "Schmidt candidate generation + Adiabatic reranking" if stage != "Stage 1" else "Baseline input"),
+                p_design.get("_selection_method", "Schmidt model" if stage != "Stage 1" else "Baseline input"),
                 p_design.get("gas", "Air"),
                 p_design.get("P_mean_bar", ""),
                 p_design.get("T_h", ""),
@@ -866,30 +763,6 @@ def export_full_results_excel(params, Q_in_max):
             ])
     autofit(ws_r)
 
-    # Adiabatic vs Schmidt comparison
-    ws_d = wb.create_sheet("03_Adiabatic_vs_Schmidt")
-    ws_d.append([
-        "Stage", "Design",
-        "P_schmidt [W]", "P_adiabatic [W]", "Delta P [%]",
-        "eta_schmidt [%]", "eta_adiabatic [%]", "Delta eta [%]",
-        "Qin_schmidt [W]", "Qin_adiabatic [W]", "Delta Qin [%]"
-    ])
-    header(ws_d)
-
-    def pct(a, b):
-        return "" if abs(a) < 1e-12 else round((b-a)/a*100, 2)
-
-    for stage, design, _ in designs:
-        Ls = cache.get((stage, design, "schmidt"), {})
-        La = cache.get((stage, design, "adiabatic"), {})
-        Ps, Pa = Ls.get("P_brake", 0), La.get("P_brake", 0)
-        Es, Ea = Ls.get("eta_brake", 0)*100, La.get("eta_brake", 0)*100
-        Qs, Qa = Ls.get("Q_in_W", 0), La.get("Q_in_W", 0)
-        ws_d.append([stage, design, round(Ps,4), round(Pa,4), pct(Ps,Pa),
-                     round(Es,4), round(Ea,4), pct(Es,Ea),
-                     round(Qs,4), round(Qa,4), pct(Qs,Qa)])
-    autofit(ws_d)
-
     # Geometry
     ws_g = wb.create_sheet("04_Geometry")
     ws_g.append(["Stage", "Design", "V_swe [cm³]", "V_swc [cm³]", "alpha"])
@@ -905,9 +778,8 @@ def export_full_results_excel(params, Q_in_max):
     return bio.getvalue()
 
 # ── Tabs ──────────────────────────────────────────────────────────────────────
-tab_schmidt, tab_both, tab_optimize, tab_theory = st.tabs([
+tab_schmidt, tab_optimize, tab_theory = st.tabs([
     "📊 Schmidt (Isothermal)",
-    "⚖️ Schmidt vs Adiabatic Comparison",
     "🎯 Optimization",
     "📚 Theory / Engine Cycle",
 ])
@@ -1012,8 +884,7 @@ with tab_schmidt:
         )
         with st.spinner("Running Q_in sweep..."):
             Q_in_range = np.linspace(50, Q_in_max, 40)
-            lf_sweep = dict(flow=True, regen_imp=True, mechanical=True,
-                            wall_cond=True, leakage=True, shuttle=False)
+            lf_sweep = dict(losses_flags)
             sw_with  = sweep_qin(params, Q_in_range, 'schmidt', lf_sweep, no_regen=False)
             sw_noreg = sweep_qin(params, Q_in_range, 'schmidt', lf_sweep, no_regen=True)
 
@@ -1108,100 +979,6 @@ with tab_schmidt:
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# TAB 2 — ADIABATIC
-# ════════════════════════════════════════════════════════════════════════════
-# Adiabatic-only tab removed from main UI.
-# The adiabatic model is shown inside the Schmidt vs Adiabatic Comparison tab.
-
-
-with tab_both:
-    st.header("⚖️ Schmidt vs Adiabatic Comparison")
-
-    use_regen_both = st.checkbox("Schmidt: with regenerator", value=True,
-                                 key='both_regen')
-    sim_s_display = sim_s if use_regen_both else sim_s_noreg
-
-    if sim_s_display and sim_a:
-        Ls = sim_s_display['losses']
-        La = sim_a['losses']
-        _fqm_b = (st.session_state.get('driving_mode') == "Fixed Heat Input (Q_in)")
-
-        if _fqm_b:
-            Th_s = sim_s_display.get('T_h_solved', sim_s_display['gas']['T_h'])
-            Th_a = sim_a.get('T_h_solved', sim_a['gas']['T_h'])
-            st.info(
-                f"🔁 **Fixed Heat Input mode** — Q_in target = **{Q_in_max} W**\n\n"
-                f"Schmidt solved T_h = **{Th_s:.1f} K** | "
-                f"Adiabatic solved T_h = **{Th_a:.1f} K**"
-            )
-
-        st.subheader("Comparison Table")
-        st.table({
-            "Metric":     ["M [g]","W_cycle [J]","W_shaft [J]","P_brake [W]",
-                           "η_brake [%]","P_mean_out [bar]"],
-            "Schmidt":    [f"{Ls['M']*1000:.4f}", f"{Ls['W_cycle']:.4f}",
-                           f"{Ls['W_shaft']:.4f}", f"{Ls['P_brake']:.2f}",
-                           f"{Ls['eta_brake']*100:.2f}", f"{Ls['P_mean']/1e5:.3f}"],
-            "Adiabatic":  [f"{La['M']*1000:.4f}", f"{La['W_cycle']:.4f}",
-                           f"{La['W_shaft']:.4f}", f"{La['P_brake']:.2f}",
-                           f"{La['eta_brake']*100:.2f}", f"{La['P_mean']/1e5:.3f}"],
-        })
-
-        st.subheader("📈 Overlaid Comparison Plots")
-        Rs   = sim_s_display['result']
-        Ra   = sim_a['result']
-        V_s  = (Rs['V_e'] + Rs['V_c']) * 1e6 + _dead_vol(sim_s_display)
-        V_a  = (Ra['V_e'] + Ra['V_c']) * 1e6 + _dead_vol(sim_a)
-        th_a = np.rad2deg(Ra['theta'])
-
-        fig_b, axes_b = plt.subplots(1, 2, figsize=(14, 5))
-        fig_b.patch.set_facecolor('white')
-
-        ax = axes_b[0]
-        ax.set_facecolor('white')
-        ax.plot(V_s, Rs['P'] / 1e5, '#1565C0', lw=2, label='Selected configuration')
-        ax.fill(V_s, Rs['P'] / 1e5, alpha=0.08, color='#1565C0')
-        ax.plot(V_a, Ra['P'] / 1e5, '#C62828', lw=2, ls='--', label='Adiabatic')
-        ax.fill(V_a, Ra['P'] / 1e5, alpha=0.08, color='#C62828')
-        ax.set(xlabel='V_total [cm³]', ylabel='P [bar]', title='P-V Diagram — Schmidt vs Adiabatic')
-        ax.legend(fontsize=9); ax.grid(alpha=0.3)
-
-        ax = axes_b[1]
-        ax.set_facecolor('white')
-        ax.plot(th_a, Ra['T_e'], '#D32F2F', lw=2, label='T_e (Adiabatic)')
-        ax.plot(th_a, Ra['T_c'], '#1976D2', lw=2, label='T_c (Adiabatic)')
-        ax.axhline(params['T_h'], color='#D32F2F', ls='--', lw=1.5, alpha=0.55,
-                   label=f"T_h = {params['T_h']} K (wall)")
-        ax.axhline(params['T_k'], color='#1976D2', ls='--', lw=1.5, alpha=0.55,
-                   label=f"T_k = {params['T_k']} K (wall)")
-        ax.set(xlabel='θ [°]', ylabel='T [K]', title='Gas Temperatures — Adiabatic vs Walls')
-        ax.legend(fontsize=8); ax.grid(alpha=0.3)
-
-        plt.tight_layout()
-        st.pyplot(fig_b); plt.close(fig_b)
-
-        st.subheader("🔥 Heat Input Budget")
-        c1, c2 = st.columns(2)
-        with c1:
-            st.markdown("**Schmidt**")
-            show_heat_budget(Ls, Q_in_max, fixed_Qin_mode=_fqm_b)
-        with c2:
-            st.markdown("**Adiabatic**")
-            show_heat_budget(La, Q_in_max, fixed_Qin_mode=_fqm_b)
-
-        if st.button("📥 Export to Excel (Schmidt vs Adiabatic Comparison)"):
-            try:
-                excel_bytes = export_excel_v10("Schmidt", sim_s_display, Q_in_max)
-                fname = f"stirling_v10_both_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
-                st.download_button("⬇️ Download Excel (Both)", excel_bytes, fname,
-                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-            except Exception as e:
-                st.error(f"Export error: {e}")
-    else:
-        st.error("One or both simulations failed — check parameters.")
-
-
-# ════════════════════════════════════════════════════════════════════════════
 # TAB 4 — ANIMATION
 # ════════════════════════════════════════════════════════════════════════════
 with tab_theory:
@@ -1245,7 +1022,7 @@ with tab_theory:
     c1, c2 = st.columns(2)
 
     with c1:
-        st.markdown("#### Real prototype P-V diagram")
+        st.markdown("#### Capstone engine P-V diagram")
         pv1_html = _autoplay_video_html(pv_video_1, max_width="100%")
         if pv1_html:
             st.markdown(pv1_html, unsafe_allow_html=True)
@@ -1425,9 +1202,9 @@ The Schmidt model gives an ideal baseline estimate.
 It is useful for understanding how geometry, phase angle, temperature ratio, and frequency affect pressure,
 work, power, heat input, and efficiency.
 
-In this simulator, Schmidt analysis is used as a baseline.  
-The adiabatic-loss model then relaxes some ideal assumptions by including non-isothermal behavior,
-flow losses, regenerator imperfection, and heat-transfer losses.
+In this simulator, the Schmidt cycle gives the indicated work, and a separate loss model
+subtracts flow (Ergun), leakage and friction losses and adds the heat lost to regenerator
+imperfection, wall conduction and the shuttle effect.
 """)
 
 
@@ -1445,8 +1222,8 @@ with tab_optimize:
     with col_stage_select:
         stage_choice = st.radio(
             "Select optimization stage:",
-            ["Stage 2 — Constrained Geometry Optimization (Prototype 2)",
-             "Stage 3 — Operating Conditions on Prototype 2",
+            ["Stage 2 — Constrained Geometry Optimization",
+             "Stage 3 — Operating Conditions on Stage 2 design",
              "Stage 4 — Full Free Geometry Optimization",
              "Custom Free Optimization"],
             horizontal=False
@@ -1456,11 +1233,11 @@ with tab_optimize:
         st.markdown("### 🧭 Engineering Story")
         st.info(
             "**Stage 1 — Baseline + Regenerator Study**  \n"
-            "Understand the original prototype and quantify the effect of the regenerator.  \n\n"
+            "Understand the original capstone engine and quantify the effect of the regenerator.  \n\n"
             "**Stage 2 — Constrained Geometry Optimization**  \n"
-            "Create Prototype 2 while keeping the existing displacer fixed.  \n\n"
+            "Create Stage 2 design while keeping the existing displacer fixed.  \n\n"
             "**Stage 3 — Operating Conditions**  \n"
-            "Use Prototype 2 geometry and optimize gas, pressure, frequency, and hot-side temperature.  \n\n"
+            "Use Stage 2 design geometry and optimize gas, pressure, frequency, and hot-side temperature.  \n\n"
             "**Stage 4 — Full Free Geometry Optimization**  \n"
             "Explore the theoretical best geometry when all main dimensions are allowed to change."
         )
@@ -1472,9 +1249,8 @@ with tab_optimize:
             "Because Schmidt assumes ideal isothermal hot and cold gas spaces, it may overestimate designs with very large swept volumes. "
             "Therefore, the optimizer applies a conservative Gamma-engine volume-balance constraint, "
             "**α = V_swc / V_swe ≤ α_max**, to avoid unrealistic geometries. "
-            "The top Schmidt candidates are then reranked with the adiabatic model, and the final selected designs are based on this second-order ranking. "
-            "This keeps the optimization fast and transparent while still exposing non-isothermal behavior, temperature swings, "
-            "and possible over-optimism in the Schmidt prediction."
+            "The heat budget is a hard constraint: a design that needs more heat than the budget is never selected. "
+            "All results are Schmidt-model results with the loss settings chosen in the sidebar."
         )
 
 
@@ -1487,11 +1263,10 @@ with tab_optimize:
             "with very large power-piston swept volume. "
             "Therefore, geometry candidates are filtered using the physical Gamma-engine volume ratio "
             "**α = V_swc / V_swe**. "
-            "This is not a direct limit on piston diameter or stroke; it is a volume-balance constraint. "
-            "The top Schmidt candidates are reranked with the adiabatic model before final selection."
+            "This is not a direct limit on piston diameter or stroke; it is a volume-balance constraint."
         )
 
-        st.subheader("Stage 2 — Constrained Geometry Optimization / Prototype 2")
+        st.subheader("Stage 2 — Constrained Geometry Optimization")
         st.info(
             "🔒 **Locked:** D_displacer, S_displacer, L_displacer "
             "(existing physical displacer). "
@@ -1522,13 +1297,12 @@ with tab_optimize:
                              ["Coarse-Fine (fast)", "LHS (better coverage)"],
                              horizontal=True, key="method_s2")
 
-        if st.button("🚀 Run Prototype 2 Optimization",
+        if st.button("🚀 Run Stage 2 Optimization",
                      disabled=len(open_specs_s2) == 0, key="run_s2"):
-            lf_s2 = dict(flow=True, regen_imp=True, mechanical=True,
-                         wall_cond=True, leakage=True, shuttle=False)
+            lf_s2 = dict(losses_flags)
             p_s2  = dict(params); p_s2['Q_in_max'] = Q_in_max
 
-            prog2 = st.progress(0, "Running Prototype 2 search...")
+            prog2 = st.progress(0, "Running Stage 2 search...")
             def cb_s2(f, msg): prog2.progress(min(f, 1.0), msg)
 
             method_key = 'lhs' if 'LHS' in method_s2 else 'coarse_fine'
@@ -1552,6 +1326,7 @@ with tab_optimize:
                     else:
                         st.error(f"❌ Infeasible — Q_in = {q2:.1f} W > {Q_in_max} W")
 
+                    st.caption("Schmidt model. " + loss_settings_caption())
                     ca, cb_c, cc, cd, ce = st.columns(5)
                     ca.metric("P_brake [W]", f"{bl2['P_brake']:.2f}")
                     cb_c.metric("η_net [%]",  f"{bl2['eta_brake']*100:.2f}")
@@ -1559,26 +1334,33 @@ with tab_optimize:
                     cd.metric("M [g]",       f"{bl2['M']*1000:.3f}")
                     ce.metric("α = V_swc/V_swe", f"{volume_ratio_alpha_app(bp2):.3f}")
 
-                    # V_swc scatter
-                    V_swc_all, P_all2 = [], []
+                    # V_swc scatter — candidates rejected by the heat budget or the
+                    # α limit are drawn separately.
+                    V_ok, P_ok, V_bad, P_bad = [], [], [], []
                     for _, p_i, l_i in all2:
                         D = p_i.get('D_power', 65.6) * 1e-3
                         S = p_i.get('S_power',  61.6) * 1e-3
-                        V_swc_all.append(math.pi * (D/2)**2 * S * 1e6)
-                        P_all2.append(l_i['P_brake'])
+                        v = math.pi * (D/2)**2 * S * 1e6
+                        ok = (l_i['Q_in_W'] <= Q_in_max) and (volume_ratio_alpha_app(p_i) <= p_i.get('alpha_max', 1.2))
+                        (V_ok if ok else V_bad).append(v)
+                        (P_ok if ok else P_bad).append(l_i['P_brake'])
 
-                    if V_swc_all:
+                    if V_ok or V_bad:
                         fig_v, ax_v = plt.subplots(figsize=(8, 4))
                         fig_v.patch.set_facecolor('white')
-                        ax_v.scatter(V_swc_all, P_all2, alpha=0.4, s=18, color='#888')
+                        if V_bad:
+                            ax_v.scatter(V_bad, P_bad, alpha=0.35, s=14, color='#E0A0A0', marker='x',
+                                         label=f'Rejected (Q_in > {Q_in_max:.0f} W or α > limit)')
+                        if V_ok:
+                            ax_v.scatter(V_ok, P_ok, alpha=0.4, s=18, color='#888', label='Feasible candidates')
                         D_best = bp2.get('D_power', 65.6) * 1e-3
                         S_best = bp2.get('S_power',  61.6) * 1e-3
                         V_best = math.pi * (D_best/2)**2 * S_best * 1e6
-                        ax_v.scatter([V_best], [bl2['P_brake']], s=120, color='#C62828',
-                                     zorder=5, label=f'Best: {V_best:.1f} cm³')
+                        ax_v.scatter([V_best], [bl2['P_brake']], s=120, color='#C62828', zorder=5,
+                                     label=f"Selected: {V_best:.1f} cm³, {bl2['P_brake']:.1f} W")
                         ax_v.set(xlabel='V_swc [cm³]', ylabel='P_brake [W]',
-                                 title='P_brake vs Power Piston Swept Volume')
-                        ax_v.legend(); ax_v.grid(alpha=0.3)
+                                 title='Stage 2 candidates — brake power vs power-piston swept volume')
+                        ax_v.legend(fontsize=8); ax_v.grid(alpha=0.3)
                         st.pyplot(fig_v); plt.close(fig_v)
             except Exception as e:
                 prog2.empty()
@@ -1589,33 +1371,23 @@ with tab_optimize:
             r2 = st.session_state['proto2_result']
             bp2 = r2['params']; bl2 = r2['losses']
             st.info(
-                f"💾 Saved Prototype 2: D_power={bp2.get('D_power',65.6):.1f} mm, "
+                f"💾 Saved Stage 2 design: D_power={bp2.get('D_power',65.6):.1f} mm, "
                 f"S_power={bp2.get('S_power',61.6):.1f} mm, "
                 f"φ={bp2.get('phi_deg',90):.0f}°, "
                 f"α={volume_ratio_alpha_app(bp2):.3f}, "
                 f"P_brake={bl2['P_brake']:.2f} W"
             )
 
-            # ── Prototype 1 vs Prototype 2 performance comparison ───────────
-            st.subheader("📊 Prototype 1 vs Prototype 2 — Performance Comparison")
+            # ── Baseline vs Stage 2 design performance comparison ───────────
+            st.subheader("📊 Baseline vs Stage 2 design — Performance Comparison")
             st.caption(
-                "Direct comparison at the same baseline operating assumptions. "
-                "This explains how much the constrained redesign improved useful shaft power and net efficiency."
+                "Same operating conditions and the same loss settings for both designs. "
+                "Baseline = the geometry in the sidebar (by default the capstone engine)."
             )
 
             try:
                 import pandas as pd
                 import math as _math
-
-                lf_cmp = dict(flow=True, regen_imp=True, mechanical=True,
-                              wall_cond=True, leakage=True, shuttle=False)
-
-                p1_cmp = dict(params)
-                p2_cmp = dict(bp2)
-
-                sim_p1_cmp = simulate(p1_cmp, model='schmidt', losses_flags=lf_cmp)
-                l1_cmp = sim_p1_cmp['losses']
-                l2_cmp = bl2
 
                 def pct(v1, v2):
                     try:
@@ -1625,71 +1397,45 @@ with tab_optimize:
                     except Exception:
                         return "—"
 
-                rows_perf = [
-                    {
-                        "Metric": "P_brake [W]",
-                        "Prototype 1": f"{l1_cmp['P_brake']:.2f}",
-                        "Prototype 2": f"{l2_cmp['P_brake']:.2f}",
-                        "Change": pct(l1_cmp['P_brake'], l2_cmp['P_brake']),
-                    },
-                    {
-                        "Metric": "η_net [%]",
-                        "Prototype 1": f"{l1_cmp['eta_brake']*100:.2f}",
-                        "Prototype 2": f"{l2_cmp['eta_brake']*100:.2f}",
-                        "Change": pct(l1_cmp['eta_brake']*100, l2_cmp['eta_brake']*100),
-                    },
-                    {
-                        "Metric": "Q_in required [W]",
-                        "Prototype 1": f"{l1_cmp['Q_in_W']:.1f}",
-                        "Prototype 2": f"{l2_cmp['Q_in_W']:.1f}",
-                        "Change": pct(l1_cmp['Q_in_W'], l2_cmp['Q_in_W']),
-                    },
-                    {
-                        "Metric": "Gas mass M [g]",
-                        "Prototype 1": f"{l1_cmp['M']*1000:.3f}",
-                        "Prototype 2": f"{l2_cmp['M']*1000:.3f}",
-                        "Change": pct(l1_cmp['M']*1000, l2_cmp['M']*1000),
-                    },
-                ]
-
+                rows_perf = []
+                perf_pairs = {}
+                for model_name, model_key in (("Schmidt", "schmidt"),):
+                    l1m = eval_design(params, model_key)
+                    l2m = eval_design(bp2, model_key)
+                    if not l1m or not l2m:
+                        continue
+                    perf_pairs[model_name] = (l1m, l2m)
+                    for metric, k, scale, nd in (("P_brake [W]", 'P_brake', 1, 2),
+                                                 ("η_net [%]", 'eta_brake', 100, 2),
+                                                 ("Q_in required [W]", 'Q_in_W', 1, 1),
+                                                 ("Gas mass M [g]", 'M', 1000, 3)):
+                        v1, v2 = l1m[k]*scale, l2m[k]*scale
+                        rows_perf.append({"Metric": metric,
+                                          "Baseline": f"{v1:.{nd}f}", "Stage 2 design": f"{v2:.{nd}f}",
+                                          "Change": pct(v1, v2)})
+                st.caption("Schmidt model, same operating conditions for both designs. " + loss_settings_caption())
                 st.dataframe(pd.DataFrame(rows_perf), width='stretch', hide_index=True)
 
-                # Small bar chart for P_brake and eta_net
-                fig_cmp, ax_cmp = plt.subplots(1, 2, figsize=(10, 4))
-
-                ax_cmp[0].bar(["Prototype 1", "Prototype 2"],
-                              [l1_cmp['P_brake'], l2_cmp['P_brake']])
-                ax_cmp[0].set_ylabel("P_brake [W]")
-                ax_cmp[0].set_title("Brake Power")
-                ax_cmp[0].grid(axis='y', alpha=0.3)
-
-                ax_cmp[1].bar(["Prototype 1", "Prototype 2"],
-                              [l1_cmp['eta_brake']*100, l2_cmp['eta_brake']*100])
-                ax_cmp[1].set_ylabel("η_net [%]")
-                ax_cmp[1].set_title("Net Efficiency")
-                ax_cmp[1].grid(axis='y', alpha=0.3)
-
-                plt.tight_layout()
-                st.pyplot(fig_cmp)
-                plt.close(fig_cmp)
+                # Bar charts: grouped by model so no bar mixes models
+                if perf_pairs:
+                    fig_cmp, ax_cmp = plt.subplots(1, 2, figsize=(10, 4))
+                    models_ = list(perf_pairs.keys())
+                    xx = np.arange(len(models_)); w_ = 0.36
+                    for j, (k, lab) in enumerate((('P_brake', 'P_brake [W]'), ('eta_brake', 'η_net [%]'))):
+                        sc_ = 100 if k == 'eta_brake' else 1
+                        ax_cmp[j].bar(xx - w_/2, [perf_pairs[m][0][k]*sc_ for m in models_], w_, label='Baseline', color='#9E9E9E')
+                        ax_cmp[j].bar(xx + w_/2, [perf_pairs[m][1][k]*sc_ for m in models_], w_, label='Stage 2 design', color='#1565C0')
+                        ax_cmp[j].set_xticks(xx); ax_cmp[j].set_xticklabels(models_)
+                        ax_cmp[j].set_ylabel(lab); ax_cmp[j].grid(axis='y', alpha=0.3)
+                    for a_ in ax_cmp: a_.set_xticks([])
+                    ax_cmp[0].set_title("Brake Power"); ax_cmp[1].set_title("Net Efficiency")
+                    ax_cmp[0].legend(fontsize=8)
+                    plt.tight_layout()
+                    st.pyplot(fig_cmp)
+                    plt.close(fig_cmp)
 
             except Exception as e:
-                st.warning(f"Could not build Prototype 1 vs Prototype 2 performance comparison: {e}")
-
-            # ── Schmidt vs Adiabatic validation ──────────────────────────────
-            try:
-                lf_cmp_models = dict(flow=True, regen_imp=True, mechanical=True,
-                                     wall_cond=True, leakage=True, shuttle=False)
-                show_schmidt_adiabatic_comparison(
-                    [
-                        ("Prototype 1", dict(params)),
-                        ("Prototype 2", dict(bp2)),
-                    ],
-                    lf_cmp_models,
-                    title="🧪 Stage 2 Validation — Schmidt vs Adiabatic"
-                )
-            except Exception as e:
-                st.warning(f"Could not run Stage 2 Schmidt vs Adiabatic comparison: {e}")
+                st.warning(f"Could not build Baseline vs Stage 2 design performance comparison: {e}")
 
             # ── Regenerator meaning table: with vs without regenerator ───────
             st.subheader("🔥 Regenerator Impact — Heat Required With vs Without Regenerator")
@@ -1701,8 +1447,7 @@ with tab_optimize:
             try:
                 import pandas as pd
 
-                lf_reg = dict(flow=True, regen_imp=True, mechanical=True,
-                              wall_cond=True, leakage=True, shuttle=False)
+                lf_reg = dict(losses_flags)
 
                 p2_with = dict(bp2)
                 p2_noreg = dict(bp2)
@@ -1716,7 +1461,7 @@ with tab_optimize:
 
                 rows_reg = [
                     {
-                        "Configuration": "Prototype 2 — with regenerator",
+                        "Configuration": "Stage 2 design — with regenerator",
                         "P_brake [W]": f"{Lw['P_brake']:.2f}",
                         "η_net [%]": f"{Lw['eta_brake']*100:.2f}",
                         "Q_in required [W]": f"{Lw['Q_in_W']:.1f}",
@@ -1727,7 +1472,7 @@ with tab_optimize:
                         "A_surface [m²]": f"{Lw.get('A_surface_reg',0):.4f}",
                     },
                     {
-                        "Configuration": "Prototype 2 — without regenerator",
+                        "Configuration": "Stage 2 design — without regenerator",
                         "P_brake [W]": f"{Ln['P_brake']:.2f}",
                         "η_net [%]": f"{Ln['eta_brake']*100:.2f}",
                         "Q_in required [W]": f"{Ln['Q_in_W']:.1f}",
@@ -1745,7 +1490,7 @@ with tab_optimize:
                 ratio_heat = Ln['Q_in_W'] / Lw['Q_in_W'] if Lw['Q_in_W'] > 0 else 0
 
                 st.info(
-                    f"Without a regenerator, this Prototype 2 design requires "
+                    f"Without a regenerator, this Stage 2 design design requires "
                     f"about {extra_heat:.1f} W more gas-side heat input "
                     f"({ratio_heat:.2f}× the with-regenerator heat input) at the same operating point."
                 )
@@ -1753,11 +1498,11 @@ with tab_optimize:
             except Exception as e:
                 st.warning(f"Could not build regenerator impact table: {e}")
 
-            # ── Prototype 1 vs Prototype 2 performance comparison ───────────
-            st.subheader("📋 Prototype 2 Design Changes")
+            # ── Baseline vs Stage 2 design performance comparison ───────────
+            st.subheader("📋 Stage 2 Design Changes")
             st.caption(
-                "Comparison between the original Prototype 1 input geometry "
-                "and the optimized Prototype 2 geometry. "
+                "Comparison between the baseline geometry (sidebar inputs) "
+                "and the optimized Stage 2 geometry. "
                 "This table explains what the optimizer physically changed."
             )
 
@@ -1765,14 +1510,11 @@ with tab_optimize:
                 import pandas as pd
                 import math as _math
 
-                p1 = dict(params)      # current baseline / Prototype 1 inputs
-                p2 = dict(bp2)         # optimized Prototype 2 parameters
+                p1 = dict(params)      # current baseline / Baseline inputs
+                p2 = dict(bp2)         # optimized Stage 2 design parameters
 
                 # Baseline simulation for performance comparison
-                lf_cmp = dict(flow=True, regen_imp=True, mechanical=True,
-                              wall_cond=True, leakage=True, shuttle=False)
-                sim_p1 = simulate(p1, model='schmidt', losses_flags=lf_cmp)
-                l1 = sim_p1['losses']
+                l1 = eval_design(p1, 'schmidt') or {}
 
                 def _val(d, key, default=0.0):
                     try:
@@ -1838,8 +1580,8 @@ with tab_optimize:
                 for name, v1, v2, nd in param_rows:
                     rows.append({
                         "Parameter": name,
-                        "Prototype 1": _fmt(v1, nd),
-                        "Prototype 2": _fmt(v2, nd),
+                        "Baseline": _fmt(v1, nd),
+                        "Stage 2 design": _fmt(v2, nd),
                         "Change": _pct_change(v1, v2),
                     })
 
@@ -1847,13 +1589,13 @@ with tab_optimize:
                 st.dataframe(df_changes, width='stretch', hide_index=True)
 
                 st.caption(
-                    "Locked in Prototype 2: D_displacer, S_displacer, and L_displacer. "
+                    "Locked in Stage 2 design: D_displacer, S_displacer, and L_displacer. "
                     "The table shows how the optimizer changed the power piston, "
                     "regenerator, volume ratios, and final performance."
                 )
 
             except Exception as e:
-                st.warning(f"Could not build Prototype 2 design-change table: {e}")
+                st.warning(f"Could not build Stage 2 design design-change table: {e}")
 
     # ── Stage 4 ───────────────────────────────────────────────────────────────
     elif stage_choice.startswith("Stage 4"):
@@ -1894,8 +1636,7 @@ with tab_optimize:
 
         if st.button("🚀 Run Stage 4 Full Geometry Optimization",
                      disabled=len(open_specs_s3) == 0, key="run_s3"):
-            lf_s3 = dict(flow=True, regen_imp=True, mechanical=True,
-                         wall_cond=True, leakage=True, shuttle=False)
+            lf_s3 = dict(losses_flags)
             p_s3  = dict(params)
             p_s3.update({'gas': 'Air', 'P_mean_bar': 1.0,
                          'f': 10.0, 'Q_in_max': Q_in_max_s3})
@@ -1970,10 +1711,10 @@ with tab_optimize:
             Q3max = s3r.get('Q_in_max', 1500)
 
             # ── Stage 4 comparison against previous prototypes ─────────────
-            st.subheader("🏁 Stage 4 Comparison — Prototype 1, Prototype 2, and Free Geometry")
+            st.subheader("🏁 Stage 4 Comparison — Baseline, Stage 2 design, and Free Geometry")
             st.caption(
                 "This table places the final free-geometry search in context. "
-                "Prototype 1 is the original baseline, Prototype 2 is the constrained redesign, "
+                "Baseline is the original baseline, Stage 2 design is the constrained redesign, "
                 "and Stage 4 shows what the model predicts if the main geometry is allowed to change freely."
             )
 
@@ -1984,32 +1725,27 @@ with tab_optimize:
 
                 rows_cmp4 = []
 
-                def add_design_row(label, params_i, losses_i):
-                    if not losses_i:
+                def add_design_row(label, params_i, _losses_unused=None):
+                    if not params_i:
                         return
-                    rows_cmp4.append({
-                        "Design": label,
-                        "P_brake [W]": f"{losses_i.get('P_brake', 0.0):.2f}",
-                        "η_net [%]": f"{losses_i.get('eta_brake', 0.0)*100:.2f}",
-                        "Q_in [W]": f"{losses_i.get('Q_in_W', 0.0):.1f}",
-                        "Gas": params_i.get('gas', 'Air') if params_i else 'Air',
-                        "P_mean [bar]": f"{params_i.get('P_mean_bar', 1.0):.1f}" if params_i else "1.0",
-                        "f [Hz]": f"{params_i.get('f', 10.0):.1f}" if params_i else "10.0",
-                    })
+                    for model_name, model_key in (("Schmidt", "schmidt"),):
+                        losses_i = eval_design(params_i, model_key)
+                        if not losses_i:
+                            continue
+                        rows_cmp4.append({
+                            "Design": label,
+                            "P_brake [W]": f"{losses_i.get('P_brake', 0.0):.2f}",
+                            "η_net [%]": f"{losses_i.get('eta_brake', 0.0)*100:.2f}",
+                            "Q_in [W]": f"{losses_i.get('Q_in_W', 0.0):.1f}",
+                            "Gas": params_i.get('gas', 'Air'),
+                            "P_mean [bar]": f"{params_i.get('P_mean_bar', 1.0):.1f}",
+                            "f [Hz]": f"{params_i.get('f', 10.0):.1f}",
+                        })
 
-                if 'baseline' in st.session_state:
-                    add_design_row(
-                        "Prototype 1 — Baseline",
-                        st.session_state['baseline'].get('params', params),
-                        st.session_state['baseline'].get('losses')
-                    )
+                add_design_row("Baseline (sidebar inputs)", dict(params))
 
                 if 'proto2_result' in st.session_state:
-                    add_design_row(
-                        "Prototype 2 — Constrained geometry",
-                        st.session_state['proto2_result'].get('params'),
-                        st.session_state['proto2_result'].get('losses')
-                    )
+                    add_design_row("Stage 2 design", st.session_state['proto2_result'].get('params'))
 
                 for label, key in [
                     ("Stage 4 — Max Power", "max_power"),
@@ -2018,8 +1754,10 @@ with tab_optimize:
                 ]:
                     d = named_designs_s4.get(key)
                     if d:
-                        add_design_row(label, d.get('params'), d.get('losses'))
+                        add_design_row(label, d.get('params'))
 
+                st.caption("Every design is re-evaluated with the current loss settings (Schmidt model). "
+                           + loss_settings_caption())
                 if rows_cmp4:
                     st.dataframe(pd.DataFrame(rows_cmp4), width='stretch', hide_index=True)
 
@@ -2044,8 +1782,7 @@ with tab_optimize:
                     p_noreg = dict(p_with)
                     p_noreg['L_r'] = 0.001  # triggers minimal-pipe no-regenerator model
 
-                    lf_rg4 = dict(flow=True, regen_imp=True, mechanical=True,
-                                  wall_cond=True, leakage=True, shuttle=False)
+                    lf_rg4 = dict(losses_flags)
 
                     sim_with4 = simulate(p_with, model='schmidt', losses_flags=lf_rg4)
                     sim_noreg4 = simulate(p_noreg, model='schmidt', losses_flags=lf_rg4)
@@ -2089,43 +1826,6 @@ with tab_optimize:
 
             except Exception as e:
                 st.warning(f"Could not build Stage 4 regenerator-impact table: {e}")
-
-            # ── Schmidt vs Adiabatic validation for Stage 4 designs ─────────
-            try:
-                lf_cmp_models = dict(flow=True, regen_imp=True, mechanical=True,
-                                     wall_cond=True, leakage=True, shuttle=False)
-
-                named_designs_s4_for_cmp = s3r.get('named', {})
-                designs_cmp_s4 = []
-
-                if 'baseline' in st.session_state:
-                    designs_cmp_s4.append((
-                        "Prototype 1",
-                        dict(st.session_state['baseline'].get('params', params))
-                    ))
-
-                if 'proto2_result' in st.session_state:
-                    designs_cmp_s4.append((
-                        "Prototype 2",
-                        dict(st.session_state['proto2_result'].get('params', params))
-                    ))
-
-                for label, key in [
-                    ("Stage 4 — Max Power", "max_power"),
-                    ("Stage 4 — Max Efficiency", "max_efficiency"),
-                    ("Stage 4 — Balanced", "balanced"),
-                ]:
-                    d = named_designs_s4_for_cmp.get(key)
-                    if d and d.get('params'):
-                        designs_cmp_s4.append((label, dict(d['params'])))
-
-                show_schmidt_adiabatic_comparison(
-                    designs_cmp_s4,
-                    lf_cmp_models,
-                    title="🧪 Stage 4 Validation — Schmidt vs Adiabatic"
-                )
-            except Exception as e:
-                st.warning(f"Could not run Stage 4 Schmidt vs Adiabatic comparison: {e}")
 
             # Power–Efficiency map
             st.subheader("📊 Power–Efficiency Map")
@@ -2183,14 +1883,13 @@ with tab_optimize:
                 "Torque = P_brake / (2π·f)."
             )
             f_vals_sweep = np.linspace(5, 25, 20)
-            lf_ft = dict(flow=True, regen_imp=True, mechanical=True,
-                         wall_cond=True, leakage=True, shuttle=False)
+            lf_ft = dict(losses_flags)
             designs_for_sweep = {}
             if 'baseline' in st.session_state:
-                designs_for_sweep['Prototype 1'] = (
+                designs_for_sweep['Baseline'] = (
                     st.session_state['baseline']['params'], '#1565C0')
             if 'proto2_result' in st.session_state:
-                designs_for_sweep['Prototype 2'] = (
+                designs_for_sweep['Stage 2 design'] = (
                     st.session_state['proto2_result']['params'], '#2E7D32')
             if bp3 is not None:
                 designs_for_sweep['Stage 4 Balanced'] = (bp3, '#C62828')
@@ -2230,18 +1929,18 @@ with tab_optimize:
             st.success(
                 "Stage 4 is not the manufacturing proposal. It is the theoretical design-space limit. "
                 "It shows how far the performance could improve if the main geometry were not constrained "
-                "by the existing prototype. Therefore, Prototype 2 is the practical redesign, while Stage 4 "
+                "by the existing capstone engine. Therefore, Stage 2 design is the practical redesign, while Stage 4 "
                 "acts as a benchmark for future redesign work."
             )
 
     # ── Stage 4 ───────────────────────────────────────────────────────────────
     elif stage_choice.startswith("Stage 3"):
-        st.subheader("Stage 3 — Operating Conditions on Prototype 2")
+        st.subheader("Stage 3 — Operating Conditions on Stage 2 design")
 
         if 'proto2_result' not in st.session_state:
             st.warning(
-                "⚠️ Run Stage 2 first to get the Prototype 2 geometry. "
-                "Stage 3 optimizes operating conditions on the constrained Prototype 2 design."
+                "⚠️ Run Stage 2 first to get the Stage 2 design geometry. "
+                "Stage 3 optimizes operating conditions on the constrained Stage 2 design design."
             )
             st.stop()
 
@@ -2249,7 +1948,7 @@ with tab_optimize:
         bp2_disp      = st.session_state['proto2_result']
         bl2_disp      = bp2_disp['losses']
         st.info(
-            f"🔒 Geometry fixed as Prototype 2: "
+            f"🔒 Geometry fixed as Stage 2 design: "
             f"D_power={proto2_params.get('D_power',65.6):.1f} mm, "
             f"S_power={proto2_params.get('S_power',61.6):.1f} mm, "
             f"D_r={proto2_params.get('D_r',40):.1f} mm, "
@@ -2270,13 +1969,12 @@ with tab_optimize:
         n_s4 = st.slider("LHS samples", 50, 400, 200, 50, key="n_s4")
 
         if st.button("🚀 Run Stage 3", key="run_s4"):
-            lf_s4 = dict(flow=True, regen_imp=True, mechanical=True,
-                         wall_cond=True, leakage=True, shuttle=False)
+            lf_s4 = dict(losses_flags)
             prog4 = st.progress(0, "Running Stage 3...")
             def cb_s4(f, msg): prog4.progress(min(f, 1.0), msg)
 
             try:
-                # V10: Stage 3 runs on Prototype 2 geometry and returns
+                # V10: Stage 3 runs on Stage 2 design geometry and returns
                 # Max Power for each gas.
                 base_ref = st.session_state.get('proto2_result', {}).get('losses')
                 s4_results = stage4_search_named(
@@ -2365,36 +2063,13 @@ with tab_optimize:
                     )
                     st.table(blocked_rows)
 
-            # ── Schmidt vs Adiabatic validation for Stage 3 operating points ──
-            try:
-                lf_cmp_models = dict(flow=True, regen_imp=True, mechanical=True,
-                                     wall_cond=True, leakage=True, shuttle=False)
-
-                designs_cmp_s3 = []
-                for gas_name in ['Air', 'Helium', 'Hydrogen']:
-                    r = s4.get(gas_name, {})
-                    for obj_label, key in [
-                        ("Max Power", "max_power"),
-                    ]:
-                        d = r.get(key)
-                        if d and d.get('params'):
-                            designs_cmp_s3.append((f"{gas_name} — {obj_label}", dict(d['params'])))
-
-                show_schmidt_adiabatic_comparison(
-                    designs_cmp_s3,
-                    lf_cmp_models,
-                    title="🧪 Stage 3 Validation — Schmidt vs Adiabatic"
-                )
-            except Exception as e:
-                st.warning(f"Could not run Stage 3 Schmidt vs Adiabatic comparison: {e}")
-
             # ── Stage 3 additional operating-condition graphs ───────────────
             # Removed from main UI to keep Stage 3 focused on:
             # 1. results tables
             # 2. heat-limit diagnostics
             # 3. pressure sweep check
 
-            # Power–Pressure graph — Prototype 1 vs Prototype 2
+            # Power–Pressure graph — Baseline vs Stage 2 design
             st.subheader("Pressure Sweep Check")
             st.caption(
                 "Diagnostic plot: shows how pressure affects brake power and where the 1500 W heat limit blocks higher pressure."
@@ -2404,8 +2079,7 @@ with tab_optimize:
             colors_gas = {'Air': '#1565C0', 'Helium': '#C62828', 'Hydrogen': '#2E7D32'}
             markers_gas = {'Air': 'o', 'Helium': 's', 'Hydrogen': '^'}
             marker_every_gas = {'Air': (0, 4), 'Helium': (1, 4), 'Hydrogen': (2, 4)}
-            lf_pp = dict(flow=True, regen_imp=True, mechanical=True,
-                         wall_cond=True, leakage=True, shuttle=False)
+            lf_pp = dict(losses_flags)
 
             fig_pp, ax_pp = plt.subplots(figsize=(10, 6))
             fig_pp.patch.set_facecolor('white')
@@ -2427,7 +2101,7 @@ with tab_optimize:
                 T_ref = chosen_params.get('T_h', proto2_params.get('T_h', params.get('T_h', 873)))
                 f_ref = chosen_params.get('f', proto2_params.get('f', params.get('f', 10)))
 
-                # Prototype 1 pressure sweep
+                # Baseline pressure sweep
                 p1_curve = dict(p_proto1_base)
                 p1_curve['gas'] = gas_name
                 p1_curve['T_h'] = T_ref
@@ -2450,7 +2124,7 @@ with tab_optimize:
                         lw=1.6,
                         ls='--',
                         alpha=0.55,
-                        label=f'{gas_name} — Prototype 1'
+                        label=f'{gas_name} — Baseline'
                     )
 
                     infeas1 = ~sw_p1['feasible']
@@ -2464,7 +2138,7 @@ with tab_optimize:
                             alpha=0.7
                         )
 
-                # Prototype 2 pressure sweep
+                # Stage 2 design pressure sweep
                 p2_curve = dict(p_proto2_base)
                 p2_curve['gas'] = gas_name
                 p2_curve['T_h'] = T_ref
@@ -2490,7 +2164,7 @@ with tab_optimize:
                         marker=markers_gas[gas_name],
                         markevery=marker_every_gas[gas_name],
                         markersize=5.5,
-                        label=f'{gas_name} — Prototype 2'
+                        label=f'{gas_name} — Stage 2 design'
                     )
 
                     infeas2 = ~sw_p2['feasible']
@@ -2507,7 +2181,7 @@ with tab_optimize:
             ax_pp.set(
                 xlabel='Mean Pressure [bar]',
                 ylabel='P_brake [W]',
-                title='Brake Power vs Pressure — Prototype 1 vs Prototype 2'
+                title='Brake Power vs Pressure — Baseline vs Stage 2 design'
             )
             ax_pp.legend(fontsize=8, ncols=2)
             ax_pp.grid(alpha=0.3)
@@ -2594,8 +2268,7 @@ with tab_optimize:
             disabled=len(open_specs_custom) == 0,
             key="run_custom_opt"
         ):
-            lf_custom = dict(flow=True, regen_imp=True, mechanical=True,
-                             wall_cond=True, leakage=True, shuttle=False)
+            lf_custom = dict(losses_flags)
 
             p_custom = dict(params)
             p_custom.update({
@@ -2697,7 +2370,7 @@ with tab_optimize:
     if has_optimization_results:
         st.caption(
             "Exports the current optimization session to Excel: inputs, selected designs, losses, "
-            "NTU regenerator metrics, Schmidt-vs-Adiabatic comparison, and adiabatic reranking methodology."
+            "and NTU regenerator metrics."
         )
 
         try:

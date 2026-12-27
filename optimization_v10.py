@@ -48,15 +48,21 @@ EXCLUDED_NOTE = (
 
 
 def _to_physics_params(p):
-    """Convert optimizer mm-unit keys to SI before simulate()."""
+    """Convert optimizer mm-unit keys to SI before simulate().
+
+    v11 fix: 'gap' reaches this function in two unit systems — in mm when the
+    optimizer opens it (0.10–0.50 mm), and already in metres when it comes from
+    the app's params (0.00025 m). The old code always multiplied by 1e-3, which
+    turned 0.25 mm into 0.25 µm and inflated the shuttle loss ×1000. That is
+    probably why the shuttle loss had been switched off in every optimization.
+    Convert only values that are clearly in mm.
+    """
     q = dict(p)
-    if 'gap' in q:
+    if 'gap' in q and q['gap'] > 1e-2:
         q['gap'] = q['gap'] * 1e-3
     return q
 
 
-
-# ── Engineering geometry constraint: Gamma volume ratio α ────────────────────
 def _volume_ratio_alpha(params):
     """
     alpha = V_swc / V_swe
@@ -113,17 +119,19 @@ def _score(losses, params, objective):
 
     Q_req = losses['Q_in_W']
     Q_max = params.get('Q_in_max', 3000)
-    heat_factor = min(1.0, Q_max / Q_req) if Q_req > 0 else 0.0
 
-    P_avail = losses['P_brake']   * heat_factor
-    eta_eff = losses['eta_brake'] * heat_factor
+    # v11: the heat budget is a hard constraint. A candidate above the budget
+    # always ranks below every feasible candidate; among infeasible candidates
+    # the one closest to the budget ranks highest (keeps the search directed).
+    if Q_req > Q_max:
+        return -(Q_req - Q_max)
 
     if objective == 'power':
-        return P_avail
+        return losses['P_brake']
     elif objective == 'efficiency':
-        return eta_eff
+        return losses['eta_brake']
     else:
-        return P_avail * eta_eff
+        return losses['P_brake'] * losses['eta_brake']
 
 
 def _run_sim(p, model_key, losses_flags, driving_mode):
@@ -416,90 +424,6 @@ def _enforce_stage2_locks(open_specs, base_params):
 
 
 
-def rerank_top_candidates_adiabatic(all_results, objective='balanced',
-                                   losses_flags=None, top_n=30,
-                                   Q_in_max=None):
-    """
-    Literature-style hierarchical optimization:
-
-    1. Schmidt generates many candidates quickly.
-    2. The top Schmidt candidates are evaluated with the adiabatic model.
-    3. The final design is selected using the adiabatic score.
-
-    Returns
-    -------
-    best_params, best_losses, reranked_results
-
-    reranked_results entries:
-    (adiabatic_score, params, adiabatic_losses, schmidt_score, schmidt_losses)
-    """
-    if losses_flags is None:
-        losses_flags = dict(flow=True, regen_imp=True, mechanical=True,
-                            wall_cond=True, leakage=True, shuttle=False)
-
-    if not all_results:
-        return None, None, []
-
-    # Keep only meaningful Schmidt candidates
-    candidates = []
-    for item in all_results:
-        if not isinstance(item, (tuple, list)) or len(item) < 3:
-            continue
-        schmidt_score, params, schmidt_losses = item[0], item[1], item[2]
-        if params is None or schmidt_losses is None:
-            continue
-        if schmidt_score == -float('inf'):
-            continue
-        if not _engineering_geometry_ok(params):
-            continue
-
-        q_s = schmidt_losses.get('Q_in_W', None)
-        if Q_in_max is not None and q_s is not None and q_s > Q_in_max:
-            continue
-
-        candidates.append((schmidt_score, params, schmidt_losses))
-
-    candidates.sort(key=lambda x: x[0], reverse=True)
-    candidates = candidates[:top_n]
-
-    reranked = []
-    best_score = -float('inf')
-    best_params = None
-    best_losses = None
-
-    for schmidt_score, params, schmidt_losses in candidates:
-        try:
-            sim_a = simulate(params, model='adiabatic', losses_flags=losses_flags)
-        except Exception:
-            continue
-
-        if sim_a is None or 'losses' not in sim_a:
-            continue
-
-        losses_a = sim_a['losses']
-        if losses_a.get('P_brake', 0) <= 0:
-            continue
-        if losses_a.get('Q_in_W', 0) <= 0:
-            continue
-
-        if Q_in_max is not None and losses_a.get('Q_in_W', 999999) > Q_in_max:
-            continue
-
-        s_a = _score(losses_a, params, objective)
-        if s_a == -float('inf'):
-            continue
-
-        reranked.append((s_a, dict(params), losses_a, schmidt_score, schmidt_losses))
-
-        if s_a > best_score:
-            best_score = s_a
-            best_params = dict(params)
-            best_losses = losses_a
-
-    reranked.sort(key=lambda x: x[0], reverse=True)
-    return best_params, best_losses, reranked
-
-
 def prototype2_search(base_params, open_specs, objective, model_key,
                       losses_flags, method='coarse_fine',
                       n_samples=300, progress_cb=None):
@@ -514,7 +438,7 @@ def prototype2_search(base_params, open_specs, objective, model_key,
     base_params : dict  must contain the locked displacer parameters
     open_specs  : list  of (key, min_val, max_val) — must NOT include locked params
     objective   : str   'power', 'efficiency', or 'balanced'
-    model_key   : str   'schmidt' or 'adiabatic'
+    model_key   : str   'schmidt'
     losses_flags: dict
     method      : str   'coarse_fine', 'lhs', or 'bayesian'
     n_samples   : int   used if method='lhs'
@@ -541,27 +465,9 @@ def prototype2_search(base_params, open_specs, objective, model_key,
             base_params, open_specs, objective, model_key,
             losses_flags, progress_cb=progress_cb)
 
-    # Literature-style second-order reality check:
-    # Schmidt generates candidates; the final Prototype 2 is selected from the
-    # top Schmidt candidates using the adiabatic model.
-    if model_key == 'schmidt' and all_results:
-        q_budget = base_params.get('Q_in_max', None)
-        bp_a, bl_a, reranked_a = rerank_top_candidates_adiabatic(
-            all_results,
-            objective=objective,
-            losses_flags=losses_flags,
-            top_n=30,
-            Q_in_max=q_budget
-        )
-
-        if bp_a is not None and bl_a is not None:
-            best_params = bp_a
-            best_losses = bl_a
-
-            # Keep the Schmidt candidate cloud for plots, but store rerank info
-            # as an attribute-like extra entry inside best params for UI/export.
-            best_params['_selection_method'] = 'Schmidt top-30 candidates reranked by Adiabatic'
-            best_params['_adiabatic_rerank_count'] = len(reranked_a)
+    # v11: selection is made with the Schmidt model only (adiabatic rerank removed).
+    if best_params is not None:
+        best_params['_selection_method'] = 'Schmidt model, heat budget and α limit as hard constraints'
 
     # Post-check: verify locked parameters are unchanged
     if best_params is not None:
@@ -712,13 +618,11 @@ def _balanced_score_from_losses(losses, ref_losses=None, w_P=0.5):
 
 
 def select_named_designs(all_results, Q_in_max=1500.0, ref_losses=None, w_P=0.5,
-                         use_adiabatic_rerank=True, top_n=50, losses_flags=None):
+                         top_n=50, losses_flags=None):
     """
     Select final named designs from feasible candidates only.
 
-    By default, this follows the hierarchical method:
-    Schmidt generates candidates, then the top candidates are reranked using
-    the adiabatic model before selecting Max Power / Max Efficiency / Balanced.
+    Candidates and their scores come from the Schmidt model.
 
     Final named designs must satisfy:
     Q_in_W <= Q_in_max
@@ -747,21 +651,6 @@ def select_named_designs(all_results, Q_in_max=1500.0, ref_losses=None, w_P=0.5,
         else:
             infeasible.append((score, params, losses))
 
-    if use_adiabatic_rerank and feasible:
-        bp_a, bl_a, reranked_a = rerank_top_candidates_adiabatic(
-            feasible,
-            objective='balanced',
-            losses_flags=losses_flags,
-            top_n=top_n,
-            Q_in_max=Q_in_max
-        )
-
-        if reranked_a:
-            feasible = [
-                (a_score, params, a_losses)
-                for a_score, params, a_losses, s_score, s_losses in reranked_a
-            ]
-
     if not feasible:
         return {
             'max_power': None,
@@ -769,7 +658,7 @@ def select_named_designs(all_results, Q_in_max=1500.0, ref_losses=None, w_P=0.5,
             'balanced': None,
             'feasible_results': [],
             'infeasible_results': infeasible,
-            'selection_method': 'No feasible adiabatic-reranked candidates' if use_adiabatic_rerank else 'Schmidt only',
+            'selection_method': 'No feasible candidates',
         }
 
     def eta_of(item):
@@ -806,7 +695,7 @@ def select_named_designs(all_results, Q_in_max=1500.0, ref_losses=None, w_P=0.5,
         },
         'feasible_results': feasible,
         'infeasible_results': infeasible,
-        'selection_method': 'Schmidt top candidates reranked by Adiabatic' if use_adiabatic_rerank else 'Schmidt only',
+        'selection_method': 'Schmidt only',
     }
 
 
